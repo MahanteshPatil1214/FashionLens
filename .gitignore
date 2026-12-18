@@ -29,6 +29,7 @@ outputs/*.png
 outputs/*.jpg
 outputs/*.csv
 outputs/*.pdf
+outputs/*.json
 
 # IDE and editor
 .vscode/
