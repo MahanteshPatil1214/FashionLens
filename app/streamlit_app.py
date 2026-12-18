@@ -516,7 +516,6 @@ def main():
                 if use_cropper and CROPPER_AVAILABLE:
                     cropped_img = st_cropper(
                         image,
-                        realtime=True,
                         box_color="#1f77b4",
                         aspect_ratio=None,
                     )
@@ -529,7 +528,7 @@ def main():
                 st.image(
                     image,
                     caption="Original Upload",
-                    use_container_width=True,
+                    width='stretch',
                 )
 
                 # Preprocess
@@ -718,7 +717,7 @@ def main():
         st.image(
             CONFUSION_MATRIX_PATH,
             caption="Confusion Matrix — rows = true class, columns = predicted class",
-            use_container_width=True,
+            width='stretch',
         )
     else:
         st.info(
@@ -731,7 +730,7 @@ def main():
         st.image(
             TRAINING_HISTORY_PLOT_PATH,
             caption="Training vs Validation Loss and Accuracy over epochs",
-            use_container_width=True,
+            width='stretch',
         )
     else:
         st.info(
@@ -754,7 +753,7 @@ def main():
             st.image(
                 FEATURE_MAPS_PATH,
                 caption="Feature maps from conv1 and conv2 layers",
-                use_container_width=True,
+                width='stretch',
             )
         else:
             st.info("Feature maps not found.")
@@ -763,7 +762,7 @@ def main():
             st.image(
                 POOLING_DIMENSIONS_PATH,
                 caption="Spatial dimension reduction through pooling (28 → 14 → 7)",
-                use_container_width=True,
+                width='stretch',
             )
         else:
             st.info("Pooling dimensions plot not found.")
