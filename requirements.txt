@@ -14,6 +14,7 @@ scikit-learn>=1.4.0
 
 # Frontend
 streamlit>=1.30.0
+streamlit-cropper>=1.0.0
 Pillow>=10.0.0
 
 # Testing

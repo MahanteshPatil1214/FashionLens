@@ -13,7 +13,13 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from src.model import FashionCNN
-from app.streamlit_app import load_model, predict, preprocess_image, CLASS_NAMES
+from app.streamlit_app import (
+    load_model,
+    predict,
+    preprocess_image,
+    is_out_of_distribution,
+    CLASS_NAMES,
+)
 from PIL import Image
 
 
@@ -78,17 +84,20 @@ def test_predict_returns_valid_class():
     model.eval()
 
     img = Image.new("L", (28, 28), color=100)
-    tensor = preprocess_image(img)
+    tensor, _ = preprocess_image(img)
 
-    pred_class, pred_name, probabilities = predict(model, tensor)
+    pred_class, pred_name, probabilities, logits = predict(model, tensor)
 
     assert 0 <= pred_class <= 9, f"Class index {pred_class} out of range [0, 9]"
     assert pred_name in CLASS_NAMES, f"Unknown class name: {pred_name}"
-    assert len(probabilities) == 10, f"Expected 10 probabilities, got {len(probabilities)}"
+    assert len(probabilities) == 10, (
+        f"Expected 10 probabilities, got {len(probabilities)}"
+    )
     assert abs(probabilities.sum() - 1.0) < 1e-5, (
         f"Probabilities should sum to 1.0, got {probabilities.sum()}"
     )
     assert pred_name == CLASS_NAMES[pred_class]
+    assert logits.shape == (1, 10)
 
 
 def test_predict_different_inputs_give_different_results():
@@ -103,11 +112,11 @@ def test_predict_different_inputs_give_different_results():
     img_black = Image.new("L", (28, 28), color=0)
     img_white = Image.new("L", (28, 28), color=255)
 
-    tensor_black = preprocess_image(img_black)
-    tensor_white = preprocess_image(img_white)
+    tensor_black, _ = preprocess_image(img_black)
+    tensor_white, _ = preprocess_image(img_white)
 
-    _, _, probs_black = predict(model, tensor_black)
-    _, _, probs_white = predict(model, tensor_white)
+    _, _, probs_black, _ = predict(model, tensor_black)
+    _, _, probs_white, _ = predict(model, tensor_white)
 
     # They should produce different probability distributions
     assert not np.allclose(probs_black, probs_white), (
@@ -125,9 +134,33 @@ def test_preprocess_then_predict_end_to_end():
     model.eval()
 
     img = Image.new("RGB", (100, 100), color=(50, 150, 200))
-    tensor = preprocess_image(img)
-    pred_class, pred_name, probabilities = predict(model, tensor)
+    tensor, _ = preprocess_image(img)
+    pred_class, pred_name, probabilities, logits = predict(model, tensor)
 
     assert 0 <= pred_class <= 9
     assert pred_name in CLASS_NAMES
     assert abs(probabilities.sum() - 1.0) < 1e-5
+
+
+def test_ood_flag_returns_tuple():
+    """is_out_of_distribution() must return (is_ood, confidence, energy, max_logit)."""
+    model = FashionCNN(num_classes=10)
+    checkpoint_path = os.path.join(
+        PROJECT_ROOT, "models", "fashion_cnn.pth"
+    )
+    model.load_state_dict(torch.load(checkpoint_path, map_location="cpu"))
+    model.eval()
+
+    dummy = torch.randn(1, 1, 28, 28)
+    with torch.no_grad():
+        logits = model(dummy)
+
+    result = is_out_of_distribution(logits)
+    assert len(result) == 4, (
+        f"Expected 4 values, got {len(result)}"
+    )
+    is_ood, confidence, energy, max_logit = result
+    assert isinstance(is_ood, bool)
+    assert 0.0 <= confidence <= 1.0
+    assert isinstance(energy, float)
+    assert isinstance(max_logit, float)
