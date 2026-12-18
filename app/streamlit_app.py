@@ -10,6 +10,7 @@ Run with:
 
 import os
 import io
+import json
 
 import streamlit as st
 import torch
@@ -44,6 +45,16 @@ NUM_CLASSES = len(CLASS_NAMES)
 IMAGE_SIZE = 28
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Directory containing saved evaluation and training artifacts
+OUTPUT_DIR = os.path.join(PROJECT_ROOT, "outputs")
+
+EVAL_RESULTS_PATH = os.path.join(OUTPUT_DIR, "evaluation_results.json")
+TRAINING_HISTORY_PATH = os.path.join(OUTPUT_DIR, "training_history.json")
+CONFUSION_MATRIX_PATH = os.path.join(OUTPUT_DIR, "confusion_matrix.png")
+TRAINING_HISTORY_PLOT_PATH = os.path.join(OUTPUT_DIR, "training_history.png")
+FEATURE_MAPS_PATH = os.path.join(OUTPUT_DIR, "feature_maps.png")
+POOLING_DIMENSIONS_PATH = os.path.join(OUTPUT_DIR, "pooling_dimensions.png")
 
 # ---------------------------------------------------------------------------
 # Model loading (cached so it only loads once per session)
@@ -333,6 +344,149 @@ def main():
                 )
         else:
             st.info("Upload an image to see the prediction here.")
+
+    # ------------------------------------------------------------------
+    # Model Insights & Visualizations Dashboard
+    # ------------------------------------------------------------------
+    st.markdown("---")
+    st.markdown("## 📊 Model Insights & Visualizations")
+    st.markdown(
+        """
+        This section shows how the CNN performed on the Fashion-MNIST test set,
+        how it learned over training epochs, and how its convolutional layers
+        extract image features. All results were saved during training
+        (Commit 5), evaluation (Commit 6), and visualization (Commit 7).
+        """
+    )
+
+    # ---- Load saved artifacts ----
+    eval_results = None
+    if os.path.exists(EVAL_RESULTS_PATH):
+        with open(EVAL_RESULTS_PATH, "r") as f:
+            eval_results = json.load(f)
+
+    training_history = None
+    if os.path.exists(TRAINING_HISTORY_PATH):
+        with open(TRAINING_HISTORY_PATH, "r") as f:
+            training_history = json.load(f)
+
+    # ---- Key metrics row ----
+    st.markdown("### Evaluation Metrics (Test Set)")
+    if eval_results:
+        m_col1, m_col2, m_col3, m_col4 = st.columns(4)
+        with m_col1:
+            st.metric("Accuracy", f"{eval_results['accuracy']:.1%}")
+        with m_col2:
+            st.metric("Precision (macro)", f"{eval_results['precision_macro']:.1%}")
+        with m_col3:
+            st.metric("Recall (macro)", f"{eval_results['recall_macro']:.1%}")
+        with m_col4:
+            st.metric("F1-score (macro)", f"{eval_results['f1_macro']:.1%}")
+
+        # Per-class metrics table
+        with st.expander("View per-class metrics"):
+            per_class = eval_results["per_class"]
+            rows = []
+            for class_name in CLASS_NAMES:
+                vals = per_class[class_name]
+                rows.append(
+                    {
+                        "Class": class_name,
+                        "Precision": f"{vals['precision']:.3f}",
+                        "Recall": f"{vals['recall']:.3f}",
+                        "F1-score": f"{vals['f1']:.3f}",
+                    }
+                )
+            st.dataframe(rows, use_container_width=True, hide_index=True)
+    else:
+        st.info(
+            "Evaluation results not found. Run `python -m src.evaluate` to "
+            "generate `outputs/evaluation_results.json`."
+        )
+
+    # ---- Confusion matrix ----
+    st.markdown("### Confusion Matrix")
+    if os.path.exists(CONFUSION_MATRIX_PATH):
+        st.image(
+            CONFUSION_MATRIX_PATH,
+            caption="Confusion Matrix — rows = true class, columns = predicted class",
+            use_container_width=True,
+        )
+    else:
+        st.info(
+            "Confusion matrix not found. Run `python -m src.evaluate` to generate it."
+        )
+
+    # ---- Training curves ----
+    st.markdown("### Training Performance")
+    if os.path.exists(TRAINING_HISTORY_PLOT_PATH):
+        st.image(
+            TRAINING_HISTORY_PLOT_PATH,
+            caption="Training vs Validation Loss and Accuracy over epochs",
+            use_container_width=True,
+        )
+    else:
+        st.info(
+            "Training history plot not found. Run `python -m src.train` then "
+            "`python -m src.visualization` to generate it."
+        )
+
+    # ---- CNN feature visualizations ----
+    st.markdown("### CNN Feature Visualizations")
+    st.markdown(
+        """
+        These images show what the convolutional layers "see" when processing
+        an input image. Early layers detect simple patterns (edges, corners),
+        while deeper layers combine them into complex shapes.
+        """
+    )
+    fm_col1, fm_col2 = st.columns(2)
+    with fm_col1:
+        if os.path.exists(FEATURE_MAPS_PATH):
+            st.image(
+                FEATURE_MAPS_PATH,
+                caption="Feature maps from conv1 and conv2 layers",
+                use_container_width=True,
+            )
+        else:
+            st.info("Feature maps not found.")
+    with fm_col2:
+        if os.path.exists(POOLING_DIMENSIONS_PATH):
+            st.image(
+                POOLING_DIMENSIONS_PATH,
+                caption="Spatial dimension reduction through pooling (28 → 14 → 7)",
+                use_container_width=True,
+            )
+        else:
+            st.info("Pooling dimensions plot not found.")
+
+    # ---- CNN explanation ----
+    with st.expander("How the CNN classifies an image (Viva explanation)"):
+        st.markdown(
+            """
+            **1. Input:** A 28×28 grayscale image (1 channel), normalized to [-1, 1].
+
+            **2. Convolutional Block 1:** 16 filters (3×3) slide over the image,
+            each detecting a simple pattern such as an edge or corner. ReLU
+            keeps only positive responses. Max-pooling (2×2) halves the size
+            to 14×14, reducing computation and adding shift robustness.
+
+            **3. Convolutional Block 2:** 32 filters (3×3) operate on the 16
+            maps from block 1, combining simple edges into complex shapes
+            (collars, sleeves, heels). Another max-pooling reduces size to 7×7.
+
+            **4. Flatten:** The 3D tensor (32, 7, 7) becomes a 1D vector of
+            1,568 elements.
+
+            **5. Fully Connected Layers:** A dense layer (1,568 → 128) learns
+            global combinations of features, followed by ReLU and Dropout
+            (50%) to prevent overfitting. The final layer (128 → 10) produces
+            one raw score (logit) per fashion category.
+
+            **6. Prediction:** Softmax converts logits to probabilities. The
+            class with the highest probability is the prediction.
+            """
+        )
 
     # ------------------------------------------------------------------
     # Sample images section (for consistent demonstrations)
