@@ -19,8 +19,10 @@ ENV/
 Thumbs.db
 
 # Data and model artifacts (large binary files - not tracked in Git)
-data/*.idx3-ubyte
-data/*.idx1-ubyte
+data/FashionMNIST/
+data/**/*.idx3-ubyte
+data/**/*.idx1-ubyte
+data/**/*.gz
 models/*.pth
 models/*.pt
 outputs/*.png
