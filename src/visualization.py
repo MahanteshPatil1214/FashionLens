@@ -21,9 +21,13 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import torch
 
 # Where to save generated figures
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "..", "outputs")
+
+# Device for running the model (CPU by default; CUDA if available)
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def _ensure_output_dir():
@@ -266,21 +270,369 @@ def plot_pixel_statistics(dataset, name="Dataset", save=True, filename=None):
 from src.dataset import CLASS_NAMES  # noqa: E402
 
 
+def plot_training_history(history, save=True, filename="training_history.png"):
+    """
+    Plot training and validation loss and accuracy curves.
+
+    These curves reveal whether the model is learning well:
+    - Both losses decreasing + both accuracies increasing = healthy learning.
+    - Train loss ↓ but val loss ↑ = overfitting (model memorizing training data).
+    - Both losses staying high = underfitting (model not learning enough).
+
+    Args:
+        history (dict): Output of src.train.train() with keys
+                        train_loss, train_acc, val_loss, val_acc.
+        save (bool): If True, save the figure to outputs/.
+        filename (str): Name of the saved PNG file.
+    """
+    epochs = range(1, len(history["train_loss"]) + 1)
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+
+    # ---- Loss curve ----
+    axes[0].plot(
+        epochs, history["train_loss"], "o-", label="Training loss", color="steelblue"
+    )
+    axes[0].plot(
+        epochs, history["val_loss"], "o-", label="Validation loss", color="orange"
+    )
+    axes[0].set_xlabel("Epoch")
+    axes[0].set_ylabel("Loss")
+    axes[0].set_title("Training vs Validation Loss")
+    axes[0].legend()
+    axes[0].grid(alpha=0.3)
+
+    # ---- Accuracy curve ----
+    axes[1].plot(
+        epochs, history["train_acc"], "o-", label="Training accuracy", color="steelblue"
+    )
+    axes[1].plot(
+        epochs, history["val_acc"], "o-", label="Validation accuracy", color="orange"
+    )
+    axes[1].set_xlabel("Epoch")
+    axes[1].set_ylabel("Accuracy")
+    axes[1].set_title("Training vs Validation Accuracy")
+    axes[1].legend()
+    axes[1].grid(alpha=0.3)
+
+    plt.suptitle("Training Performance", fontsize=14, y=1.02)
+    plt.tight_layout()
+
+    if save:
+        _ensure_output_dir()
+        path = os.path.join(OUTPUT_DIR, filename)
+        plt.savefig(path, dpi=150, bbox_inches="tight")
+        print(f"Saved: {path}")
+
+    _show_if_interactive()
+
+
+def _register_activation_hooks(model):
+    """
+    Attach forward hooks to conv1 and conv2 to capture their output activations.
+
+    Returns a dict mapping layer name -> captured activation tensor, and a list
+    of hook handles (to remove them later and avoid memory leaks).
+
+    Args:
+        model (FashionCNN): The CNN model.
+
+    Returns:
+        activations (dict): Will be filled by the hooks during forward pass.
+        hooks (list): Removable hook handles.
+    """
+    activations = {}
+
+    def make_hook(name):
+        def hook(module, input, output):
+            activations[name] = output.detach().cpu()
+        return hook
+
+    hooks = []
+    hooks.append(model.conv1.register_forward_hook(make_hook("conv1")))
+    hooks.append(model.pool1.register_forward_hook(make_hook("pool1")))
+    hooks.append(model.conv2.register_forward_hook(make_hook("conv2")))
+    hooks.append(model.pool2.register_forward_hook(make_hook("pool2")))
+
+    return activations, hooks
+
+
+def visualize_conv_feature_maps(model, image_tensor, save=True, filename="feature_maps.png"):
+    """
+    Visualize feature maps (activations) from the convolutional layers.
+
+    For a single input image, we run a forward pass and capture the output of
+    each conv layer. Each channel of the output is a feature map showing where
+    a particular filter detected a pattern.
+
+    Early layers (conv1) detect simple patterns like edges and corners.
+    Deeper layers (conv2) detect more complex patterns like shapes and object
+    parts.
+
+    Args:
+        model (FashionCNN): The CNN model (in eval mode).
+        image_tensor (torch.Tensor): A single normalized image of shape (1, 28, 28).
+        save (bool): If True, save the figure to outputs/.
+        filename (str): Name of the saved PNG file.
+    """
+    model.eval()
+    activations, hooks = _register_activation_hooks(model)
+
+    with torch.no_grad():
+        _ = model(image_tensor.unsqueeze(0).to(DEVICE))  # add batch dim
+
+    # Remove hooks immediately after capturing activations
+    for hook in hooks:
+        hook.remove()
+
+    # Denormalize the input image for display
+    input_image = image_tensor * 0.5 + 0.5
+    input_image = input_image.squeeze().numpy()
+    input_image = np.clip(input_image, 0, 1)
+
+    # conv1: 16 feature maps of size 28x28
+    conv1_maps = activations["conv1"][0]  # (16, 28, 28)
+    # conv2: 32 feature maps of size 7x7 (after pool2)
+    conv2_maps = activations["pool2"][0]  # (32, 7, 7)
+
+    # Show input + first 8 conv1 maps + first 8 conv2 maps
+    num_conv1 = min(8, conv1_maps.shape[0])
+    num_conv2 = min(8, conv2_maps.shape[0])
+    total_plots = 1 + num_conv1 + num_conv2
+
+    cols = 4
+    rows = (total_plots + cols - 1) // cols
+
+    fig, axes = plt.subplots(rows, cols, figsize=(12, 3 * rows))
+    axes = axes.flatten()
+
+    plot_idx = 0
+
+    # Input image
+    axes[plot_idx].imshow(input_image, cmap="gray")
+    axes[plot_idx].set_title("Input Image", fontsize=9)
+    axes[plot_idx].axis("off")
+    plot_idx += 1
+
+    # conv1 feature maps
+    for i in range(num_conv1):
+        axes[plot_idx].imshow(conv1_maps[i], cmap="viridis")
+        axes[plot_idx].set_title(f"Conv1 Map {i}", fontsize=9)
+        axes[plot_idx].axis("off")
+        plot_idx += 1
+
+    # conv2 (after pool2) feature maps
+    for i in range(num_conv2):
+        axes[plot_idx].imshow(conv2_maps[i], cmap="viridis")
+        axes[plot_idx].set_title(f"Conv2+Pool2 Map {i}", fontsize=9)
+        axes[plot_idx].axis("off")
+        plot_idx += 1
+
+    # Hide unused subplots
+    for j in range(plot_idx, len(axes)):
+        axes[j].axis("off")
+
+    plt.suptitle(
+        "CNN Feature Maps — conv1 detects edges/textures; conv2 detects shapes",
+        fontsize=12,
+        y=1.02,
+    )
+    plt.tight_layout()
+
+    if save:
+        _ensure_output_dir()
+        path = os.path.join(OUTPUT_DIR, filename)
+        plt.savefig(path, dpi=150, bbox_inches="tight")
+        print(f"Saved: {path}")
+
+    _show_if_interactive()
+
+
+def demonstrate_pooling_dimensions(model, image_tensor, save=True, filename="pooling_dimensions.png"):
+    """
+    Show how spatial dimensions change at each stage of the CNN.
+
+    Passes a single image through the network and prints/captures the tensor
+    shape after each layer. Max pooling halves height and width each time:
+    28 -> 14 -> 7.
+
+    Also creates a side-by-side visual of the input, after pool1, and after
+    pool2 to show the progressive downsampling.
+
+    Args:
+        model (FashionCNN): The CNN model.
+        image_tensor (torch.Tensor): A single normalized image of shape (1, 28, 28).
+        save (bool): If True, save the figure to outputs/.
+        filename (str): Name of the saved PNG file.
+    """
+    model.eval()
+    activations, hooks = _register_activation_hooks(model)
+
+    with torch.no_grad():
+        _ = model(image_tensor.unsqueeze(0).to(DEVICE))
+
+    for hook in hooks:
+        hook.remove()
+
+    # Print dimension changes
+    print("\n" + "=" * 60)
+    print("Spatial Dimension Changes Through the CNN")
+    print("=" * 60)
+    print(f"Input image:        {tuple(image_tensor.shape)}  (C, H, W)")
+    print(f"After conv1:        {tuple(activations['conv1'][0].shape)}  (16 filters preserve 28x28)")
+    print(f"After pool1:        {tuple(activations['pool1'][0].shape)}  (2x2 max-pool: 28x28 -> 14x14)")
+    print(f"After conv2:        {tuple(activations['conv2'][0].shape)}  (32 filters preserve 14x14)")
+    print(f"After pool2:        {tuple(activations['pool2'][0].shape)}  (2x2 max-pool: 14x14 -> 7x7)")
+    print(f"After flatten:      {32 * 7 * 7}  (32 channels x 7 x 7)")
+    print(f"After fc1:          128")
+    print(f"After fc2 (logits): 10  (one per fashion class)")
+    print("=" * 60 + "\n")
+
+    # Visual: input -> after pool1 -> after pool2
+    input_image = image_tensor * 0.5 + 0.5
+    input_image = input_image.squeeze().numpy()
+    input_image = np.clip(input_image, 0, 1)
+
+    pool1_map = activations["pool1"][0][0].numpy()  # first channel after pool1
+    pool2_map = activations["pool2"][0][0].numpy()  # first channel after pool2
+
+    fig, axes = plt.subplots(1, 3, figsize=(10, 3))
+
+    axes[0].imshow(input_image, cmap="gray")
+    axes[0].set_title(f"Input\n{tuple(image_tensor.shape)}", fontsize=9)
+    axes[0].axis("off")
+
+    axes[1].imshow(pool1_map, cmap="gray")
+    axes[1].set_title(f"After pool1\n{tuple(activations['pool1'][0][0].shape)}", fontsize=9)
+    axes[1].axis("off")
+
+    axes[2].imshow(pool2_map, cmap="gray")
+    axes[2].set_title(f"After pool2\n{tuple(activations['pool2'][0][0].shape)}", fontsize=9)
+    axes[2].axis("off")
+
+    plt.suptitle("Max Pooling Reduces Spatial Dimensions (28 -> 14 -> 7)", fontsize=12, y=1.05)
+    plt.tight_layout()
+
+    if save:
+        _ensure_output_dir()
+        path = os.path.join(OUTPUT_DIR, filename)
+        plt.savefig(path, dpi=150, bbox_inches="tight")
+        print(f"Saved: {path}")
+
+    _show_if_interactive()
+
+
+def print_cnn_layer_explanations():
+    """
+    Print a plain-English explanation of each CNN layer's role.
+
+    Useful for viva preparation — you can quote these explanations when
+    defending the project.
+    """
+    print("\n" + "=" * 60)
+    print("CNN Layer Explanations (for Viva / Report)")
+    print("=" * 60)
+    explanations = [
+        ("Input", "28x28 grayscale image (1 channel). Pixel values normalized to [-1, 1]."),
+        ("conv1 (Conv2d 1->16, k=3, pad=1)",
+         "16 filters slide over the image. Each filter learns to detect a "
+         "simple pattern (edge, corner, texture). Padding=1 keeps the "
+         "spatial size at 28x28. Output: 16 feature maps of 28x28."),
+        ("ReLU", "Replaces negative values with 0. Adds non-linearity so the "
+         "network can learn complex, non-straight-line patterns."),
+        ("pool1 (MaxPool2d 2x2)", "Takes the maximum value in each 2x2 window. "
+         "Halves dimensions: 28x28 -> 14x14. Reduces computation and makes "
+         "features robust to small shifts in position."),
+        ("conv2 (Conv2d 16->32, k=3, pad=1)",
+         "32 filters operate on the 16 maps from conv1. They detect more "
+         "complex patterns (shapes, object parts) by combining simple edges. "
+         "Output: 32 feature maps of 14x14."),
+        ("pool2 (MaxPool2d 2x2)", "Halves dimensions again: 14x14 -> 7x7. "
+         "Further reduces computation and abstraction level."),
+        ("Flatten", "Converts the 3D tensor (32, 7, 7) into a 1D vector of "
+         "1568 elements so it can be fed into fully connected layers."),
+        ("fc1 (Linear 1568->128)", "Every input connects to every output. "
+         "Learns global combinations of features for classification. "
+         "Output: 128 values."),
+        ("ReLU", "Non-linearity again after fc1."),
+        ("Dropout (p=0.5)", "Randomly sets 50% of units to 0 during training. "
+         "Prevents overfitting by forcing the network to not rely on "
+         "any single neuron."),
+        ("fc2 (Linear 128->10)", "Final layer. Produces 10 raw scores "
+         "(logits), one per fashion class. The class with the highest "
+         "logit is the prediction."),
+    ]
+    for name, desc in explanations:
+        print(f"\n{name}:")
+        print(f"  {desc}")
+    print("=" * 60 + "\n")
+
+
 if __name__ == "__main__":
     """
-    Standalone verification: load the dataset and generate all visualizations.
+    Standalone verification: load the dataset and model, generate all
+    visualizations including training curves and CNN feature maps.
     Run with: python -m src.visualization
+
+    Note: Run `python -m src.train` first to generate a trained checkpoint
+    and training history. The feature maps use the saved checkpoint; the
+    training curves are read from outputs/training_history.json if present.
     """
-    from src.dataset import load_datasets
+    import json as _json
+
+    from src.dataset import load_datasets, create_data_loaders
+    from src.model import FashionCNN
 
     train_dataset, test_dataset = load_datasets()
+    _, test_loader = create_data_loaders(
+        train_dataset, test_dataset, batch_size=64
+    )
 
     print("\nGenerating visualizations...")
 
+    # ---- Data visualizations (Commit 3) ----
     plot_sample_images(train_dataset, num_samples=10)
     plot_one_image_per_class(train_dataset)
     plot_class_distribution(train_dataset, name="Training")
     plot_class_distribution(test_dataset, name="Test")
     plot_pixel_statistics(train_dataset, name="Training")
+
+    # ---- Model + feature maps (Commit 7) ----
+    model = FashionCNN(num_classes=10)
+
+    # Load checkpoint if available for feature-map visualization
+    checkpoint_path = os.path.join(
+        os.path.dirname(__file__), "..", "models", "fashion_cnn.pth"
+    )
+    if os.path.exists(checkpoint_path):
+        model.load_state_dict(torch.load(checkpoint_path, map_location=DEVICE))
+        print(f"Loaded trained model from: {checkpoint_path}")
+    else:
+        print("No checkpoint found — using untrained model for feature maps.")
+
+    model = model.to(DEVICE)
+    model.eval()
+
+    # Pick one sample image for feature map visualization
+    sample_image, sample_label = train_dataset[0]
+    print(f"\nSample image class: {sample_label} ({CLASS_NAMES[sample_label]})")
+
+    visualize_conv_feature_maps(model, sample_image)
+    demonstrate_pooling_dimensions(model, sample_image)
+    print_cnn_layer_explanations()
+
+    # ---- Training curves (Commit 7) ----
+    history_path = os.path.join(OUTPUT_DIR, "training_history.json")
+    if os.path.exists(history_path):
+        with open(history_path, "r") as f:
+            history = _json.load(f)
+        print(f"\nLoaded training history from: {history_path}")
+        plot_training_history(history)
+    else:
+        print(
+            "\nNo training history found. Run `python -m src.train` first to "
+            "generate outputs/training_history.json, then re-run this module "
+            "to plot the training curves."
+        )
 
     print("\nAll visualizations saved to outputs/")

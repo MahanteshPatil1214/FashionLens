@@ -14,6 +14,7 @@ Run with: python -m src.train
 """
 
 import os
+import json
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -24,6 +25,9 @@ from src.model import FashionCNN, count_parameters
 # Directory to save trained model checkpoints
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "..", "models")
 CHECKPOINT_PATH = os.path.join(MODEL_DIR, "fashion_cnn.pth")
+
+# Directory to save training history and plots
+OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "..", "outputs")
 
 # Hyperparameters (kept small for CPU-only systems with 8 GB RAM)
 BATCH_SIZE = 64
@@ -210,6 +214,13 @@ def train():
     print("-" * 70)
     print(f"Training complete. Best validation accuracy: {best_val_acc:.4f}")
     print(f"Best model saved to: {CHECKPOINT_PATH}")
+
+    # ---- Save training history for visualization (Commit 7) ----
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    history_path = os.path.join(OUTPUT_DIR, "training_history.json")
+    with open(history_path, "w") as f:
+        json.dump(history, f, indent=2)
+    print(f"Training history saved to: {history_path}")
 
     return history
 
