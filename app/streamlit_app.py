@@ -47,17 +47,19 @@ CHECKPOINT_PATH = os.path.join(MODEL_DIR, "fashion_cnn.pth")
 DATA_DIR = os.path.join(PROJECT_ROOT, "data")
 SAMPLES_DIR = os.path.join(DATA_DIR, "samples")
 
+# Fashion-MNIST class labels in the ORIGINAL index order (0-9).
+# This order MUST match the model's output logit order.
 CLASS_NAMES = [
-    "T-shirt/top",
-    "Trouser",
-    "Pullover",
-    "Dress",
-    "Coat",
-    "Sandal",
-    "Shirt",
-    "Sneaker",
-    "Bag",
-    "Ankle boot",
+    "T-shirt/top",   # 0
+    "Trouser",       # 1
+    "Pullover",      # 2
+    "Dress",         # 3
+    "Coat",          # 4
+    "Sandal",        # 5
+    "Shirt",         # 6
+    "Sneaker",       # 7
+    "Bag",           # 8
+    "Ankle boot",    # 9
 ]
 
 NUM_CLASSES = len(CLASS_NAMES)
@@ -108,8 +110,102 @@ def load_model():
 
 
 # ---------------------------------------------------------------------------
-# Preprocessing
+# Preprocessing — shared by app and tests
 # ---------------------------------------------------------------------------
+def _composite_rgba_on_white(image: Image.Image) -> Image.Image:
+    """
+    Composite an RGBA image onto a white background before grayscale
+    conversion. This matches the common case of product photos with
+    transparent backgrounds.
+
+    Args:
+        image (PIL.Image.Image): Input image (any mode).
+
+    Returns:
+        PIL.Image.Image: RGB image with transparency composited on white.
+    """
+    if image.mode == "RGBA":
+        background = Image.new("RGB", image.size, (255, 255, 255))
+        background.paste(image, mask=image.split()[-1])  # use alpha as mask
+        return background
+    if image.mode == "LA":
+        background = Image.new("L", image.size, 255)
+        background.paste(image, mask=image.split()[-1])
+        return background.convert("RGB")
+    return image.convert("RGB")
+
+
+def _estimate_border_brightness(image: Image.Image) -> float:
+    """
+    Estimate average brightness of the border pixels.
+
+    Used to detect whether the background is light (typical product photo)
+    or dark (Fashion-MNIST style).
+
+    Args:
+        image (PIL.Image.Image): Grayscale PIL image.
+
+    Returns:
+        float: Mean border pixel value in [0, 255].
+    """
+    arr = np.array(image)
+    h, w = arr.shape
+    if h < 3 or w < 3:
+        return float(arr.mean())
+
+    top = arr[0, :]
+    bottom = arr[-1, :]
+    left = arr[1:-1, 0]
+    right = arr[1:-1, -1]
+    border = np.concatenate([top, bottom, left, right])
+    return float(border.mean())
+
+
+def _crop_to_object_bbox(
+    image: Image.Image, bg_value: int, pad: int = 8
+) -> Image.Image:
+    """
+    Crop to the bounding box of non-background pixels and add padding.
+
+    This removes excess background so that when the image is resized to
+    28×28, the object occupies most of the frame — matching Fashion-MNIST
+    where the item is centered and fills most of the frame.
+
+    Args:
+        image (PIL.Image.Image): Grayscale PIL image.
+        bg_value (int): Background pixel value (0=black, 255=white).
+        pad (int): Padding in pixels to add around the bounding box.
+
+    Returns:
+        PIL.Image.Image: Cropped and padded grayscale image.
+    """
+    arr = np.array(image)
+    h, w = arr.shape
+
+    # Determine foreground mask: pixels that differ significantly from bg
+    if bg_value > 128:  # light background -> foreground is darker
+        mask = arr < (bg_value - 30)
+    else:  # dark background -> foreground is lighter
+        mask = arr > (bg_value + 30)
+
+    if not mask.any():
+        # No foreground detected; return original
+        return image
+
+    rows = np.any(mask, axis=1)
+    cols = np.any(mask, axis=0)
+    rmin, rmax = np.where(rows)[0][[0, -1]]
+    cmin, cmax = np.where(cols)[0][[0, -1]]
+
+    # Add padding, clipped to image bounds
+    rmin = max(0, rmin - pad)
+    rmax = min(h - 1, rmax + pad)
+    cmin = max(0, cmin - pad)
+    cmax = min(w - 1, cmax + pad)
+
+    return image.crop((cmin, rmin, cmax + 1, rmax + 1))
+
+
 def _pad_to_square(image: Image.Image, fill_value: int = 0) -> Image.Image:
     """
     Pad a PIL image to a square canvas, centering the original content.
@@ -136,89 +232,88 @@ def _pad_to_square(image: Image.Image, fill_value: int = 0) -> Image.Image:
     return square
 
 
-def _estimate_border_brightness(image: Image.Image) -> float:
-    """
-    Estimate average brightness of the border pixels.
-
-    Used to auto-suggest color inversion: if the border is bright, the
-    image may be a dark object on a light background (inverse of
-    Fashion-MNIST's light item on dark background).
-
-    Args:
-        image (PIL.Image.Image): Grayscale PIL image.
-
-    Returns:
-        float: Mean border pixel value in [0, 255].
-    """
-    arr = np.array(image)
-    h, w = arr.shape
-    if h < 3 or w < 3:
-        return float(arr.mean())
-
-    # Sample border pixels (top, bottom, left, right edges)
-    top = arr[0, :]
-    bottom = arr[-1, :]
-    left = arr[1:-1, 0]
-    right = arr[1:-1, -1]
-    border = np.concatenate([top, bottom, left, right])
-    return float(border.mean())
-
-
 def preprocess_image(
     image: Image.Image,
-    invert: bool = False,
+    invert: str = "auto",  # "auto", True, False
     target_size: int = IMAGE_SIZE,
     fill_value: int = 0,
+    crop_to_object: bool = True,
 ) -> tuple:
     """
     Preprocess a PIL image to match the training pipeline exactly.
 
     Steps:
-        1. Convert to grayscale ('L') — Fashion-MNIST is single-channel.
-        2. Pad to square preserving aspect ratio (fill with black).
-        3. Resize to target_size x target_size (default 28x28).
-        4. Optionally invert colors (useful for dark item on light bg).
-        5. Convert to PyTorch tensor — pixels scaled from [0,255] to [0,1],
-           shape (1, 28, 28).
-        6. Normalize with mean=0.5, std=0.5 — maps to [-1, 1],
-           matching training: Normalize((0.5,), (0.5,)).
-        7. Add batch dimension — shape (1, 1, 28, 28).
+        1. Composite RGBA/LA on white background (handles PNG transparency).
+        2. Convert to grayscale ('L') — Fashion-MNIST is single-channel.
+        3. Estimate background from border pixels; auto-invert if the
+           background is light (product photo -> dark background like FMNIST).
+        4. Crop to object bounding box (optional) to remove excess background.
+        5. Pad to square preserving aspect ratio (fill with black).
+        6. Resize to target_size x target_size using LANCZOS.
+        7. Convert to PyTorch tensor [0,1], then normalize to [-1,1]
+           via Normalize((0.5,), (0.5,)) — identical to training.
+        8. Add batch dimension — shape (1, 1, 28, 28).
 
     This mirrors src/dataset.py get_transforms():
         ToTensor()  ->  Normalize((0.5,), (0.5,))
 
     Args:
         image (PIL.Image.Image): Input image in any mode/size.
-        invert (bool): If True, invert pixel values (255 - pixel).
+        invert (str or bool): "auto" (detect from border), True, or False.
         target_size (int): Output size (default 28).
         fill_value (int): Padding fill value (0 = black, matches training).
+        crop_to_object (bool): Whether to crop to object bounding box first.
 
     Returns:
         tensor (torch.Tensor): Preprocessed tensor (1, 1, 28, 28).
         processed_image (PIL.Image.Image): The 28x28 grayscale image for display.
+        info (dict): Diagnostic info (bg_value, invert_applied, etc.).
     """
-    # 1. Grayscale
+    info = {}
+
+    # 1. Composite transparency on white, then convert to RGB
+    image = _composite_rgba_on_white(image)
+
+    # 2. Grayscale
     image = ImageOps.grayscale(image)
 
-    # 2. Pad to square preserving aspect ratio
-    image = _pad_to_square(image, fill_value=fill_value)
+    # 3. Estimate background brightness from border pixels
+    bg_value = _estimate_border_brightness(image)
+    info["bg_value"] = bg_value
+    info["background_is_light"] = bg_value > 128
 
-    # 3. Resize to 28x28
+    # 4. Determine inversion
+    if invert == "auto":
+        invert_applied = bg_value > 128  # light bg -> invert to dark bg
+    else:
+        invert_applied = bool(invert)
+    info["invert_applied"] = invert_applied
+
+    if invert_applied:
+        image = ImageOps.invert(image)
+        # After inversion, background becomes dark (0), so fill_value stays 0
+        bg_value = 255 - bg_value
+        info["bg_value_after_invert"] = bg_value
+
+    # 5. Crop to object bounding box (remove excess background)
+    if crop_to_object:
+        image = _crop_to_object_bbox(image, bg_value=bg_value if not invert_applied else 0)
+
+    # 6. Pad to square preserving aspect ratio
+    image = _pad_to_square(image, fill_value=0)
+
+    # 7. Resize to 28x28
     image = image.resize((target_size, target_size), Image.Resampling.LANCZOS)
 
-    # 4. Optional inversion
-    if invert:
-        image = ImageOps.invert(image)
-
-    # Keep a copy for display before tensor conversion
+    # Keep a copy for display (nearest-neighbor enlarged version shown in UI)
     processed_image = image.copy()
 
-    # 5-6. Convert to tensor [0,1] then normalize to [-1,1]
+    # 8-9. Convert to tensor [0,1] then normalize to [-1,1]
     arr = np.array(image, dtype=np.float32) / 255.0
     tensor = torch.from_numpy(arr).unsqueeze(0).unsqueeze(0)  # (1, 1, 28, 28)
     tensor = (tensor - 0.5) / 0.5  # Normalize((0.5,), (0.5,))
 
-    return tensor, processed_image
+    return tensor, processed_image, info
 
 
 def suggest_inversion(image: Image.Image) -> bool:
@@ -260,10 +355,54 @@ def energy_score(logits: torch.Tensor, temperature: float = 1.0) -> float:
     return float(-logsumexp.item())
 
 
+def calibrate_energy_threshold(
+    model,
+    test_dataset,
+    percentile: float = 95.0,
+    device: torch.device = DEVICE,
+) -> float:
+    """
+    Calibrate the energy threshold on the Fashion-MNIST test set.
+
+    Uses the given percentile of in-distribution energy scores as the
+    threshold. Inputs with energy above this threshold are flagged as OOD.
+
+    Energy = -logsumexp(logits). Lower (more negative) = confident/in-distribution.
+    Higher (less negative) = uncertain/OOD.
+
+    We set threshold at the 95th percentile of FMNIST energies so that
+    ~95% of in-distribution images fall below it (not flagged), and
+    OOD inputs with higher energy are flagged.
+
+    Args:
+        model: Trained FashionCNN model.
+        test_dataset: Fashion-MNIST test dataset.
+        percentile: Percentile of in-distribution energy to use as threshold.
+        device: Torch device for inference.
+
+    Returns:
+        float: Recommended energy threshold.
+    """
+    model.eval()
+    energies = []
+
+    with torch.no_grad():
+        for i in range(len(test_dataset)):
+            image_tensor, _ = test_dataset[i]
+            input_tensor = image_tensor.unsqueeze(0).to(device)
+            logits = model(input_tensor)
+            e = energy_score(logits)
+            energies.append(e)
+
+    energies = np.array(energies)
+    threshold = float(np.percentile(energies, percentile))
+    return threshold
+
+
 def is_out_of_distribution(
     logits: torch.Tensor,
     confidence_threshold: float = 0.7,
-    energy_threshold: float = 5.0,
+    energy_threshold: float = None,
     temperature: float = 1.0,
 ) -> tuple:
     """
@@ -278,7 +417,7 @@ def is_out_of_distribution(
     Args:
         logits (torch.Tensor): Raw model output (1, 10).
         confidence_threshold (float): Below this => OOD (default 0.7).
-        energy_threshold (float): Above this => OOD (default 5.0).
+        energy_threshold (float): Above this => OOD. If None, no energy check.
         temperature (float): Temperature for energy score (default 1.0).
 
     Returns:
@@ -292,7 +431,9 @@ def is_out_of_distribution(
     max_logit = float(logits.max().item())
     energy = energy_score(logits, temperature=temperature)
 
-    is_ood = (confidence < confidence_threshold) or (energy > energy_threshold)
+    is_ood = confidence < confidence_threshold
+    if energy_threshold is not None:
+        is_ood = is_ood or (energy > energy_threshold)
 
     return is_ood, confidence, energy, max_logit
 
@@ -414,7 +555,7 @@ def main():
     )
 
     # ------------------------------------------------------------------
-    # Sidebar: OOD thresholds
+    # Sidebar: OOD thresholds and preprocessing options
     # ------------------------------------------------------------------
     st.sidebar.markdown("### ⚙️ OOD Detection Thresholds")
     st.sidebar.markdown(
@@ -430,35 +571,43 @@ def main():
         help="If max class probability is below this, the input is flagged "
              "as out-of-distribution. Default 0.7.",
     )
+
+    # Calibrated energy threshold (computed on FMNIST test set)
+    default_energy = 5.0
+    try:
+        import sys
+        if PROJECT_ROOT not in sys.path:
+            sys.path.insert(0, PROJECT_ROOT)
+        from src.dataset import load_datasets
+
+        _, test_dataset = load_datasets()
+        model = load_model()
+        if model is not None:
+            default_energy = calibrate_energy_threshold(
+                model, test_dataset, percentile=5.0
+            )
+    except Exception:
+        pass
+
     energy_threshold = st.sidebar.slider(
-        "Maximum energy score",
+        "Maximum energy score (OOD)",
         min_value=0.0,
         max_value=15.0,
-        value=5.0,
+        value=default_energy,
         step=0.5,
         help="If energy (-logsumexp of logits) is above this, the input is "
-             "flagged as out-of-distribution. Default 5.0.",
-    )
-    st.sidebar.markdown(
-        "Recalibrate: run `python verify_ood.py` on Fashion-MNIST test images "
-        "and real photos to find sensible defaults for your data."
+             "flagged as out-of-distribution. Default auto-calibrated from "
+             "FMNIST test set (5th percentile).",
     )
 
-    # ------------------------------------------------------------------
-    # Preprocessing options
-    # ------------------------------------------------------------------
     st.sidebar.markdown("### 🖼️ Preprocessing Options")
-    auto_invert = st.sidebar.checkbox(
-        "Auto-suggest color inversion",
-        value=True,
-        help="If checked, the app will suggest inverting colors when the "
-             "image border is bright (dark item on light background).",
-    )
-    manual_invert = st.sidebar.checkbox(
-        "Invert colors (manual override)",
-        value=False,
-        help="Manually invert pixel values (255 - pixel). Enable this if "
-             "your item is dark on a light background.",
+    invert_option = st.sidebar.radio(
+        "Color inversion",
+        options=["Auto", "Invert", "No invert"],
+        index=0,
+        help="Auto: detect light background and invert to match "
+             "Fashion-MNIST (light item on dark background). "
+             "Invert: always invert. No invert: never invert.",
     )
     use_cropper = st.sidebar.checkbox(
         "Enable interactive cropper",
@@ -500,27 +649,44 @@ def main():
                  "plain background.",
         )
 
+        invert_applied = False
+        inversion_suggested = False
+        bg_value = None
+
         if uploaded_file is not None:
             try:
                 image = Image.open(uploaded_file)
 
-                # Determine inversion
-                invert_applied = manual_invert
-                inversion_suggested = False
-                if auto_invert and not manual_invert:
-                    gray_for_check = ImageOps.grayscale(image)
-                    inversion_suggested = suggest_inversion(gray_for_check)
-                    invert_applied = inversion_suggested
+                # Determine inversion setting
+                invert_param = "auto"
+                if invert_option == "Invert":
+                    invert_param = True
+                elif invert_option == "No invert":
+                    invert_param = False
 
-                # Optional cropping
+                # Preprocess (get info for diagnostics)
+                input_tensor, processed_28, info = preprocess_image(
+                    image,
+                    invert=invert_param,
+                )
+                invert_applied = info["invert_applied"]
+                inversion_suggested = info["background_is_light"] and invert_param == "auto"
+                bg_value = info["bg_value"]
+
+                # Optional cropping (UI-level, separate from preprocessing crop)
                 if use_cropper and CROPPER_AVAILABLE:
                     cropped_img = st_cropper(
                         image,
                         box_color="#1f77b4",
                         aspect_ratio=None,
                     )
-                    # st_cropper returns a cropped image; use it if different
                     image_to_process = cropped_img
+                    # Re-preprocess the cropped image
+                    input_tensor, processed_28, info = preprocess_image(
+                        image_to_process,
+                        invert=invert_param,
+                    )
+                    invert_applied = info["invert_applied"]
                 else:
                     image_to_process = image
 
@@ -531,28 +697,24 @@ def main():
                     width='stretch',
                 )
 
-                # Preprocess
-                input_tensor, processed_28 = preprocess_image(
-                    image_to_process,
-                    invert=invert_applied,
+                # Show preprocessed 28x28 enlarged with nearest-neighbor
+                st.markdown("**Preprocessed input (what the model sees):**")
+                enlarged = processed_28.resize(
+                    (280, 280), Image.Resampling.NEAREST
                 )
-
-                # Show preprocessed 28x28
                 st.image(
-                    processed_28,
-                    caption=f"Preprocessed ({IMAGE_SIZE}x{IMAGE_SIZE}) "
-                            f"{'[inverted]' if invert_applied else ''}",
-                    width=150,
+                    enlarged,
+                    caption=f"28×28 grayscale {'[inverted]' if invert_applied else ''}",
+                    width=200,
                 )
 
-                if inversion_suggested and not manual_invert:
+                if inversion_suggested:
                     st.info(
-                        "💡 Color inversion auto-suggested: the image border "
-                        "is bright, suggesting a dark item on a light "
-                        "background (inverse of Fashion-MNIST format)."
+                        "💡 Color inversion auto-applied: the image border is "
+                        "bright (light background), so the image was inverted "
+                        "to match Fashion-MNIST format (light item on dark "
+                        "background)."
                     )
-
-                image = image_to_process  # keep reference for prediction block
 
             except Exception as e:
                 st.error(
@@ -568,11 +730,6 @@ def main():
 
         if image is not None:
             try:
-                # Re-preprocess cleanly for prediction (ensures consistency)
-                input_tensor, _ = preprocess_image(
-                    image,
-                    invert=invert_applied,
-                )
                 (
                     predicted_class,
                     predicted_name,
@@ -590,10 +747,11 @@ def main():
                 # ---- Main prediction display ----
                 if is_ood:
                     st.warning(
-                        "⚠️ **This image looks different from what the model "
-                        "was trained on.** Try a single, centered clothing "
-                        "item on a plain background. The prediction below may "
-                        "be unreliable."
+                        "⚠️ **Low confidence / may be out of distribution.** "
+                        "This image looks different from what the model was "
+                        "trained on. Try a single, centered clothing item "
+                        "on a plain background. The prediction below may be "
+                        "unreliable."
                     )
                     pred_bg = "#ffeeba"  # light amber
                     pred_color = "#8a6d1b"
@@ -619,13 +777,14 @@ def main():
                     unsafe_allow_html=True,
                 )
 
-                # Class-wise probabilities bar chart
+                # Class-wise probabilities bar chart (explicit CLASS_NAMES order)
                 st.markdown("### Class Probabilities")
-                prob_dict = {
-                    CLASS_NAMES[i]: float(probabilities[i])
+                # Build in explicit CLASS_NAMES order (not alphabetical)
+                prob_items = [
+                    (CLASS_NAMES[i], float(probabilities[i]))
                     for i in range(NUM_CLASSES)
-                }
-                st.bar_chart(prob_dict)
+                ]
+                st.bar_chart(dict(prob_items))
 
                 # Show top-3 predictions
                 st.markdown("### Top 3 Predictions")
@@ -644,6 +803,8 @@ def main():
                     st.write(f"**Confidence threshold:** {confidence_threshold:.2f}")
                     st.write(f"**Energy threshold:** {energy_threshold:.2f}")
                     st.write(f"**Flagged as OOD:** {is_ood}")
+                    st.write(f"**Background brightness:** {bg_value:.0f}")
+                    st.write(f"**Inversion applied:** {invert_applied}")
 
             except Exception as e:
                 st.error(
@@ -842,14 +1003,16 @@ def main():
           not perfect and should be recalibrated for your specific data.
 
         ### How it works
-        1. Your image is converted to grayscale, padded to square, and
+        1. Your image is converted to grayscale (RGBA composited on white).
+        2. Background brightness is estimated; light backgrounds are inverted
+           to match Fashion-MNIST (light item on dark background).
+        3. The object is cropped to its bounding box, padded to square, and
            resized to 28×28 pixels.
-        2. Pixel values are normalized to [-1, 1] (matching training).
-        3. Optional color inversion handles dark items on light backgrounds.
-        4. The CNN passes the image through convolutional layers that detect
+        4. Pixel values are normalized to [-1, 1] (matching training).
+        5. The CNN passes the image through convolutional layers that detect
            edges, textures, and shapes, then fully connected layers that
            produce a score for each of the 10 categories.
-        5. Softmax converts logits to probabilities; the highest is the
+        6. Softmax converts logits to probabilities; the highest is the
            prediction. The OOD guard checks confidence and energy score.
         """
     )

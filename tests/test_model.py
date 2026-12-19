@@ -84,7 +84,7 @@ def test_predict_returns_valid_class():
     model.eval()
 
     img = Image.new("L", (28, 28), color=100)
-    tensor, _ = preprocess_image(img)
+    tensor, _, _ = preprocess_image(img)
 
     pred_class, pred_name, probabilities, logits = predict(model, tensor)
 
@@ -109,17 +109,26 @@ def test_predict_different_inputs_give_different_results():
     model.load_state_dict(torch.load(checkpoint_path, map_location="cpu"))
     model.eval()
 
-    img_black = Image.new("L", (28, 28), color=0)
-    img_white = Image.new("L", (28, 28), color=255)
+    # Create two clearly different images: one with a bright center (shoe-like)
+    # on dark background, one with a dark center on light background
+    img_a = Image.new("L", (28, 28), color=0)  # dark background
+    img_a_pixels = np.array(img_a)
+    img_a_pixels[10:18, 10:18] = 200  # bright square in center
+    img_a = Image.fromarray(img_a_pixels, mode="L")
 
-    tensor_black, _ = preprocess_image(img_black)
-    tensor_white, _ = preprocess_image(img_white)
+    img_b = Image.new("L", (28, 28), color=255)  # light background
+    img_b_pixels = np.array(img_b)
+    img_b_pixels[10:18, 10:18] = 50  # dark square in center
+    img_b = Image.fromarray(img_b_pixels, mode="L")
 
-    _, _, probs_black, _ = predict(model, tensor_black)
-    _, _, probs_white, _ = predict(model, tensor_white)
+    tensor_a, _, _ = preprocess_image(img_a, invert="auto")
+    tensor_b, _, _ = preprocess_image(img_b, invert="auto")
+
+    _, _, probs_a, _ = predict(model, tensor_a)
+    _, _, probs_b, _ = predict(model, tensor_b)
 
     # They should produce different probability distributions
-    assert not np.allclose(probs_black, probs_white), (
+    assert not np.allclose(probs_a, probs_b), (
         "Different inputs should produce different predictions"
     )
 
@@ -134,7 +143,7 @@ def test_preprocess_then_predict_end_to_end():
     model.eval()
 
     img = Image.new("RGB", (100, 100), color=(50, 150, 200))
-    tensor, _ = preprocess_image(img)
+    tensor, _, _ = preprocess_image(img)
     pred_class, pred_name, probabilities, logits = predict(model, tensor)
 
     assert 0 <= pred_class <= 9
@@ -164,3 +173,14 @@ def test_ood_flag_returns_tuple():
     assert 0.0 <= confidence <= 1.0
     assert isinstance(energy, float)
     assert isinstance(max_logit, float)
+
+
+def test_class_names_order_matches_fashion_mnist():
+    """CLASS_NAMES must match the official Fashion-MNIST index order."""
+    expected = [
+        "T-shirt/top", "Trouser", "Pullover", "Dress", "Coat",
+        "Sandal", "Shirt", "Sneaker", "Bag", "Ankle boot",
+    ]
+    assert CLASS_NAMES == expected, (
+        f"CLASS_NAMES order mismatch:\n  Got:      {CLASS_NAMES}\n  Expected: {expected}"
+    )
